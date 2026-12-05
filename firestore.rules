@@ -1,0 +1,199 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudioScene(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'selectedId',
+          'shadingMode',
+          'timeline',
+          'world',
+          'objects',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'selectedId',
+          'shadingMode',
+          'timeline',
+          'world',
+          'objects',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 80
+        && data.selectedId is string
+        && data.selectedId.size() <= 128
+        && data.shadingMode is string
+        && data.shadingMode in ['wireframe', 'solid', 'matcap', 'material', 'rendered']
+        && data.timeline is map
+        && data.world is map
+        && data.objects is list
+        && data.objects.size() <= 60
+        && (data.objects.size() == 0 || data.objects[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAnimationClip(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'name',
+          'fps',
+          'totalFrames',
+          'easing',
+          'tracks',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'name',
+          'fps',
+          'totalFrames',
+          'easing',
+          'tracks',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.fps is number
+        && data.fps >= 6
+        && data.fps <= 60
+        && data.totalFrames is number
+        && data.totalFrames >= 12
+        && data.totalFrames <= 2400
+        && data.easing is string
+        && data.easing in ['smooth', 'linear', 'bounce']
+        && data.tracks is list
+        && data.tracks.size() <= 40
+        && (data.tracks.size() == 0 || data.tracks[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'email',
+          'displayName',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /scenes/{sceneId} {
+      allow get: if isValidId(sceneId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(sceneId)
+        && isSignedIn()
+        && isValidStudioScene(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(sceneId)
+        && isOwner(existing().ownerId)
+        && isValidStudioScene(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'selectedId',
+          'shadingMode',
+          'timeline',
+          'world',
+          'objects',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(sceneId) && isOwner(existing().ownerId);
+    }
+
+    match /animations/{animationId} {
+      allow get: if isValidId(animationId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(animationId)
+        && isSignedIn()
+        && isValidAnimationClip(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(animationId)
+        && isOwner(existing().ownerId)
+        && isValidAnimationClip(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'fps',
+          'totalFrames',
+          'easing',
+          'tracks',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(animationId) && isOwner(existing().ownerId);
+    }
+  }
+}

@@ -1,0 +1,175 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile stored by authenticated Firebase UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified account email address",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Creator display name",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "StudioScene": {
+      "title": "StudioScene",
+      "description": "User-owned 3D scene document with native objects, timeline, and lighting settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Scene title",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "selectedId": {
+          "type": "string",
+          "description": "Currently selected object ID",
+          "maxLength": 128
+        },
+        "shadingMode": {
+          "type": "string",
+          "enum": ["wireframe", "solid", "matcap", "material", "rendered"],
+          "description": "Viewport shading mode"
+        },
+        "timeline": {
+          "type": "object",
+          "description": "Timeline playback settings"
+        },
+        "world": {
+          "type": "object",
+          "description": "Lighting, exposure, camera FOV, and stage settings"
+        },
+        "objects": {
+          "type": "array",
+          "description": "List of procedural 3D objects and keyframes in the scene"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "selectedId",
+        "shadingMode",
+        "timeline",
+        "world",
+        "objects",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AnimationClip": {
+      "title": "AnimationClip",
+      "description": "Reusable keyframe animation clip owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Clip display name",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "fps": {
+          "type": "number",
+          "description": "Frames per second"
+        },
+        "totalFrames": {
+          "type": "number",
+          "description": "Clip duration in frames"
+        },
+        "easing": {
+          "type": "string",
+          "enum": ["smooth", "linear", "bounce"],
+          "description": "Interpolation easing mode"
+        },
+        "tracks": {
+          "type": "array",
+          "description": "Native array of object keyframe tracks"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "fps",
+        "totalFrames",
+        "easing",
+        "tracks",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profile keyed by Firebase Auth UID."
+    },
+    "/scenes/{sceneId}": {
+      "schema": { "$ref": "#/entities/StudioScene" },
+      "description": "Saved 3D studio scenes owned by authenticated creators."
+    },
+    "/animations/{animationId}": {
+      "schema": { "$ref": "#/entities/AnimationClip" },
+      "description": "Saved reusable 3D animation clips owned by authenticated creators."
+    }
+  }
+}

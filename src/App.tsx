@@ -1,15 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { Redo2, Undo2, WifiOff } from 'lucide-react';
 import { ViewportCanvas, ViewportHandle } from './components/ViewportCanvas';
 import { TopBar } from './components/TopBar';
 import { StudioDock } from './components/StudioDock';
+import { auth, googleAuthProvider } from './lib/firebase';
 import {
+  CloudAnimationRecord,
+  CloudSceneRecord,
+  deleteCloudAnimation,
+  deleteCloudScene,
+  loadCloudAnimations,
+  loadCloudScenes,
+  saveCloudAnimation,
+  saveCloudScene,
+  upsertUserProfile,
+} from './lib/firestoreStore';
+import {
+  AgentActivityItem,
+  AnimationPresetId,
   CameraPreset,
+  CapturedMediaItem,
   DockTab,
   InteractionMode,
   KeyframeData,
   LightingPreset,
   MaterialConfig,
+  McpStatusInfo,
   MeshPrimitiveType,
   ModifierConfig,
   ProportionalEditSettings,
@@ -33,11 +50,19 @@ import {
   PRIMITIVE_CATALOG,
   SCENE_TEMPLATES,
 } from './engine/presets';
+import {
+  evaluateKeyframesAtFrame,
+  exportAnimationClipDocument,
+  generateAnimationPresetKeyframes,
+  parseAnimationClipDocument,
+  reverseKeyframes,
+  scaleKeyframeTiming,
+} from './engine/animationEngine';
 import { importModelFile } from './engine/importedAssets';
 
 const SHADING_ORDER: ShadingMode[] = ['wireframe', 'solid', 'matcap', 'material', 'rendered'];
 const MODE_ORDER: InteractionMode[] = ['object', 'edit', 'sculpt'];
-const STORAGE_KEY = 'blender_web_studio_v1';
+const STORAGE_KEY = 'blender_web_studio_v2';
 const MAX_HISTORY = 25;
 
 function triggerHaptic(): void {
@@ -127,6 +152,52 @@ export function App() {
   const [isOnline, setIsOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
+  const [captures, setCaptures] = useState<CapturedMediaItem[]>([]);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [copiedPose, setCopiedPose] = useState<{
+    position: [number, number, number];
+    rotation: [number, number, number];
+    scale: [number, number, number];
+  } | null>(null);
+  const [mcpStatus, setMcpStatus] = useState<McpStatusInfo | null>(null);
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [cloudScenes, setCloudScenes] = useState<CloudSceneRecord[]>([]);
+  const [cloudAnimations, setCloudAnimations] = useState<CloudAnimationRecord[]>([]);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+
+  const clientIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `studio-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  );
+  const applyingRemoteRef = useRef(false);
+  const hasUserMutatedRef = useRef(false);
+  const sseConnectedRef = useRef(false);
+  const timelineRef = useRef(timeline);
+  timelineRef.current = timeline;
+  const capturesRef = useRef(captures);
+  capturesRef.current = captures;
+
+  useEffect(() => {
+    return () => {
+      capturesRef.current.forEach((item) => URL.revokeObjectURL(item.url));
+    };
+  }, []);
+
+  const refreshMcpInfo = useCallback(async () => {
+    try {
+      const res = await fetch('/api/mcp/info');
+      if (!res.ok) return;
+      const info = (await res.json()) as McpStatusInfo;
+      setMcpStatus(info);
+    } catch {
+      // Ignore transient network errors when offline
+    }
+  }, []);
 
   // Autosave procedural scene and world settings to localStorage
   useEffect(() => {
@@ -154,6 +225,7 @@ export function App() {
 
   const commitObjects = useCallback(
     (updater: (prev: SceneObjectData[]) => SceneObjectData[]) => {
+      hasUserMutatedRef.current = true;
       setObjects((prev) => {
         const next = updater(prev);
         setPast((h) => [...h.slice(-(MAX_HISTORY - 1)), prev]);
@@ -331,7 +403,7 @@ export function App() {
     commitObjects(() => INITIAL_SCENE_OBJECTS);
     setWorld(INITIAL_WORLD_SETTINGS);
     setTimeline(INITIAL_TIMELINE_STATE);
-    setSelectedId('obj-suzanne');
+    setSelectedId('obj-cow');
     setInteractionMode('object');
     viewportRef.current?.setCameraPreset('perspective');
   }, [commitObjects]);
@@ -341,9 +413,20 @@ export function App() {
       const tpl = SCENE_TEMPLATES.find((t) => t.id === templateId);
       if (!tpl) return;
       triggerHaptic();
-      commitObjects(() => tpl.objects.map((o) => ({ ...o, material: { ...o.material }, modifiers: { ...o.modifiers } })));
+      commitObjects(() =>
+        tpl.objects.map((o) => ({
+          ...o,
+          material: { ...o.material },
+          modifiers: { ...o.modifiers },
+          keyframes: o.keyframes ? o.keyframes.map((k) => ({ ...k })) : undefined,
+        }))
+      );
       setWorld({ ...tpl.world });
-      setTimeline({ ...INITIAL_TIMELINE_STATE });
+      setTimeline({
+        ...INITIAL_TIMELINE_STATE,
+        playing: Boolean(tpl.autoPlay),
+        easing: tpl.id === 'cow_chase' ? 'linear' : 'smooth',
+      });
       setShadingMode(tpl.shadingMode);
       setSelectedId(tpl.selectedId);
       setInteractionMode(tpl.id === 'sculpt_clay' ? 'sculpt' : 'object');
@@ -415,9 +498,22 @@ export function App() {
         if (!gizmoStartSnapshotRef.current) {
           gizmoStartSnapshotRef.current = prev;
         }
-        const next = prev.map((o) =>
-          o.id === id ? { ...o, position, rotation, scale } : o
-        );
+        const tl = timelineRef.current;
+        const shouldAutoKey = Boolean(commitHistory && tl.autoKey);
+        const targetFrame = Math.max(1, Math.round(tl.currentFrame));
+        const next = prev.map((o) => {
+          if (o.id !== id) return o;
+          if (!shouldAutoKey) return { ...o, position, rotation, scale };
+          const entry: KeyframeData = {
+            frame: targetFrame,
+            position: [...position],
+            rotation: [...rotation],
+            scale: [...scale],
+          };
+          const existing = (o.keyframes ?? []).filter((k) => Math.round(k.frame) !== targetFrame);
+          const sorted = [...existing, entry].sort((a, b) => a.frame - b.frame);
+          return { ...o, position, rotation, scale, keyframes: sorted };
+        });
         if (commitHistory && gizmoStartSnapshotRef.current) {
           const snap = gizmoStartSnapshotRef.current;
           gizmoStartSnapshotRef.current = null;
@@ -450,12 +546,26 @@ export function App() {
   const handleUpdateTransform = useCallback(
     (axis: 'position' | 'rotation' | 'scale', index: 0 | 1 | 2, value: number) => {
       if (!selectedId) return;
+      const tl = timelineRef.current;
+      const targetFrame = Math.max(1, Math.round(tl.currentFrame));
       commitObjects((prev) =>
         prev.map((o) => {
           if (o.id !== selectedId) return o;
           const tuple: [number, number, number] = [...o[axis]];
           tuple[index] = value;
-          return { ...o, [axis]: tuple };
+          const updated: SceneObjectData = { ...o, [axis]: tuple };
+          if (!tl.autoKey) return updated;
+          const entry: KeyframeData = {
+            frame: targetFrame,
+            position: [...updated.position],
+            rotation: [...updated.rotation],
+            scale: [...updated.scale],
+          };
+          const existing = (o.keyframes ?? []).filter((k) => Math.round(k.frame) !== targetFrame);
+          return {
+            ...updated,
+            keyframes: [...existing, entry].sort((a, b) => a.frame - b.frame),
+          };
         })
       );
     },
@@ -548,6 +658,240 @@ export function App() {
     setTimeline((prev) => (prev.playing === playing ? prev : { ...prev, playing }));
   }, []);
 
+  const handleApplyAnimationPreset = useCallback(
+    (preset: AnimationPresetId) => {
+      if (!selectedId) return;
+      triggerHaptic();
+      const target = objects.find((o) => o.id === selectedId);
+      if (!target) return;
+      const { keyframes, easing } = generateAnimationPresetKeyframes(
+        preset,
+        {
+          position: target.position,
+          rotation: target.rotation,
+          scale: target.scale,
+        },
+        timeline.totalFrames
+      );
+      commitObjects((prev) =>
+        prev.map((o) => (o.id === selectedId ? { ...o, keyframes } : o))
+      );
+      setTimeline((prev) => ({
+        ...prev,
+        easing,
+        currentFrame: 1,
+        playing: true,
+      }));
+    },
+    [selectedId, objects, timeline.totalFrames, commitObjects]
+  );
+
+  const handleReverseAnimation = useCallback(() => {
+    if (!selectedId) return;
+    triggerHaptic();
+    commitObjects((prev) =>
+      prev.map((o) =>
+        o.id === selectedId && o.keyframes
+          ? { ...o, keyframes: reverseKeyframes(o.keyframes, timeline.totalFrames) }
+          : o
+      )
+    );
+  }, [selectedId, timeline.totalFrames, commitObjects]);
+
+  const handleScaleAnimationSpeed = useCallback(
+    (factor: number) => {
+      if (!selectedId) return;
+      triggerHaptic();
+      let maxFrameFound = timeline.totalFrames;
+      commitObjects((prev) =>
+        prev.map((o) => {
+          if (o.id !== selectedId || !o.keyframes || o.keyframes.length === 0) return o;
+          const scaled = scaleKeyframeTiming(o.keyframes, factor, 600);
+          maxFrameFound = Math.max(24, ...scaled.map((k) => k.frame));
+          return { ...o, keyframes: scaled };
+        })
+      );
+      setTimeline((prev) => ({
+        ...prev,
+        totalFrames: Math.max(24, Math.min(600, maxFrameFound)),
+      }));
+    },
+    [selectedId, timeline.totalFrames, commitObjects]
+  );
+
+  const handleClearObjectAnimation = useCallback(() => {
+    if (!selectedId) return;
+    triggerHaptic();
+    commitObjects((prev) =>
+      prev.map((o) => (o.id === selectedId ? { ...o, keyframes: undefined } : o))
+    );
+    setTimeline((prev) => ({ ...prev, playing: false, currentFrame: 1 }));
+  }, [selectedId, commitObjects]);
+
+  const handleCopyCurrentPose = useCallback(() => {
+    if (!selectedObject) return;
+    triggerHaptic();
+    const evaluated =
+      selectedObject.keyframes && selectedObject.keyframes.length > 0
+        ? evaluateKeyframesAtFrame(
+            selectedObject.keyframes,
+            timeline.currentFrame,
+            timeline.easing
+          )
+        : null;
+    setCopiedPose({
+      position: [...(evaluated?.position ?? selectedObject.position)],
+      rotation: [...(evaluated?.rotation ?? selectedObject.rotation)],
+      scale: [...(evaluated?.scale ?? selectedObject.scale)],
+    });
+  }, [selectedObject, timeline.currentFrame, timeline.easing]);
+
+  const handlePastePoseAtFrame = useCallback(() => {
+    if (!selectedId || !copiedPose) return;
+    triggerHaptic();
+    const targetFrame = Math.max(1, Math.round(timeline.currentFrame));
+    commitObjects((prev) =>
+      prev.map((o) => {
+        if (o.id !== selectedId) return o;
+        const entry: KeyframeData = {
+          frame: targetFrame,
+          position: [...copiedPose.position],
+          rotation: [...copiedPose.rotation],
+          scale: [...copiedPose.scale],
+        };
+        const existing = (o.keyframes ?? []).filter((k) => Math.round(k.frame) !== targetFrame);
+        return {
+          ...o,
+          position: [...copiedPose.position],
+          rotation: [...copiedPose.rotation],
+          scale: [...copiedPose.scale],
+          keyframes: [...existing, entry].sort((a, b) => a.frame - b.frame),
+        };
+      })
+    );
+  }, [selectedId, copiedPose, timeline.currentFrame, commitObjects]);
+
+  const handleExportAnimationJSON = useCallback(() => {
+    triggerHaptic();
+    const doc = exportAnimationClipDocument(objects, selectedId, timeline);
+    const blob = new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'blender-animation.bwa.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [objects, selectedId, timeline]);
+
+  const handleImportAnimationJSON = useCallback(
+    async (file: File) => {
+      const text = await file.text();
+      const doc = parseAnimationClipDocument(text);
+      triggerHaptic();
+      commitObjects((prev) =>
+        prev.map((o) => {
+          const byName = doc.tracks.find(
+            (t) => t.objectName.trim().toLowerCase() === o.name.trim().toLowerCase()
+          );
+          if (byName) {
+            return { ...o, keyframes: byName.keyframes };
+          }
+          if (o.id === selectedId && doc.tracks[0]) {
+            return { ...o, keyframes: doc.tracks[0].keyframes };
+          }
+          return o;
+        })
+      );
+      setTimeline((prev) => ({
+        ...prev,
+        fps: doc.fps,
+        totalFrames: doc.totalFrames,
+        easing: doc.easing,
+        currentFrame: 1,
+        playing: true,
+      }));
+    },
+    [selectedId, commitObjects]
+  );
+
+  const handleCapturePhoto = useCallback(() => {
+    triggerHaptic();
+    void viewportRef.current?.capturePhoto(true);
+  }, []);
+
+  const handleToggleVideoRecord = useCallback(() => {
+    triggerHaptic();
+    if (isRecording) {
+      viewportRef.current?.stopVideoRecording();
+    } else {
+      viewportRef.current?.startVideoRecording('manual');
+    }
+  }, [isRecording]);
+
+  const handleRecordAnimationVideo = useCallback(() => {
+    triggerHaptic();
+    viewportRef.current?.startVideoRecording('animation');
+  }, []);
+
+  const handleMediaCaptured = useCallback((item: CapturedMediaItem) => {
+    triggerHaptic();
+    setCaptures((prev) => [item, ...prev].slice(0, 24));
+    if (item.kind === 'video') {
+      setActiveTab('captures');
+    }
+  }, []);
+
+  const handleDeleteCapture = useCallback((id: string) => {
+    triggerHaptic();
+    setCaptures((prev) => {
+      const target = prev.find((c) => c.id === id);
+      if (target) URL.revokeObjectURL(target.url);
+      return prev.filter((c) => c.id !== id);
+    });
+  }, []);
+
+  const handleTestMcpAgent = useCallback(
+    async (action: 'bounce' | 'spin' | 'gold' = 'bounce') => {
+      triggerHaptic();
+      const toolCall =
+        action === 'gold'
+          ? {
+              name: 'update_material',
+              arguments: {
+                objectId: selectedId ?? undefined,
+                color: '#fbbf24',
+                metalness: 0.96,
+                roughness: 0.18,
+                clearcoat: 0.35,
+              },
+            }
+          : {
+              name: 'apply_animation_preset',
+              arguments: {
+                preset: action === 'spin' ? 'turntable_360' : 'bounce_drop',
+                objectId: selectedId ?? undefined,
+                play: true,
+              },
+            };
+
+      await fetch('/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: `ui-test-${Date.now()}`,
+          method: 'tools/call',
+          params: toolCall,
+        }),
+      });
+      void refreshMcpInfo();
+    },
+    [selectedId, refreshMcpInfo]
+  );
+
   const handleUpdateWorld = useCallback((patch: Partial<WorldSettings>) => {
     setWorld((prev) => ({ ...prev, ...patch }));
   }, []);
@@ -567,6 +911,344 @@ export function App() {
     triggerHaptic();
     viewportRef.current?.setCameraPreset(preset);
   }, []);
+
+  // Live SSE bridge for MCP AI agents & multi-tab sync
+  useEffect(() => {
+    void refreshMcpInfo();
+    if (typeof EventSource === 'undefined') return;
+    const es = new EventSource('/api/studio/events');
+    es.onopen = () => {
+      sseConnectedRef.current = true;
+      void refreshMcpInfo();
+    };
+
+    es.addEventListener('state_sync', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          sourceClientId?: string;
+          state?: {
+            objects?: SceneObjectData[];
+            selectedId?: string | null;
+            timeline?: Partial<TimelineState>;
+            world?: Partial<WorldSettings>;
+            shadingMode?: ShadingMode;
+            revision?: number;
+          };
+        };
+        if (payload.sourceClientId === clientIdRef.current) return;
+        if (payload.sourceClientId === 'server-init') {
+          if (saved && (payload.state?.revision ?? 1) <= 1) {
+            return;
+          }
+        }
+        if (!payload.state) return;
+
+        applyingRemoteRef.current = true;
+        if (Array.isArray(payload.state.objects)) {
+          const remoteObjs = normalizeObjects(payload.state.objects);
+          setObjects((prev) => {
+            const imported = prev.filter((o) => o.primitive === 'imported');
+            return [...remoteObjs, ...imported];
+          });
+        }
+        if (payload.state.selectedId !== undefined) {
+          setSelectedId(payload.state.selectedId);
+        }
+        if (payload.state.timeline) {
+          setTimeline((prev) => ({ ...prev, ...payload.state!.timeline }));
+        }
+        if (payload.state.world) {
+          setWorld((prev) => ({ ...prev, ...payload.state!.world }));
+        }
+        if (payload.state.shadingMode) {
+          setShadingMode(payload.state.shadingMode);
+        }
+        window.setTimeout(() => {
+          applyingRemoteRef.current = false;
+        }, 60);
+        void refreshMcpInfo();
+      } catch {
+        // Ignore malformed SSE event payload
+      }
+    });
+
+    es.addEventListener('agent_activity', (ev) => {
+      try {
+        const entry = JSON.parse((ev as MessageEvent).data) as AgentActivityItem;
+        setMcpStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                recentActivity: [
+                  entry,
+                  ...prev.recentActivity.filter((a) => a.id !== entry.id),
+                ].slice(0, 25),
+              }
+            : prev
+        );
+      } catch {
+        // Ignore malformed activity event
+      }
+    });
+
+    es.addEventListener('viewport_command', (ev) => {
+      try {
+        const cmd = JSON.parse((ev as MessageEvent).data) as
+          | { type: 'camera'; preset: CameraPreset | 'frame' }
+          | { type: 'capture'; kind: 'photo' | 'video' };
+        if (cmd.type === 'camera') {
+          viewportRef.current?.setCameraPreset(cmd.preset);
+        } else if (cmd.type === 'capture') {
+          if (cmd.kind === 'photo') {
+            void viewportRef.current?.capturePhoto(false);
+            setActiveTab('captures');
+          } else {
+            viewportRef.current?.startVideoRecording('animation');
+            setActiveTab('captures');
+          }
+        }
+      } catch {
+        // Ignore malformed viewport command
+      }
+    });
+
+    return () => {
+      sseConnectedRef.current = false;
+      es.close();
+    };
+  }, [refreshMcpInfo, saved]);
+
+  // Debounced sync of local studio edits up to the MCP server store
+  useEffect(() => {
+    if (applyingRemoteRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (applyingRemoteRef.current) return;
+      const serializable = objects.filter((o) => o.primitive !== 'imported');
+      void fetch('/api/studio/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: clientIdRef.current,
+          objects: serializable,
+          selectedId,
+          timeline: {
+            playing: timeline.playing,
+            currentFrame: Math.round(timelineRef.current.currentFrame),
+            totalFrames: timeline.totalFrames,
+            fps: timeline.fps,
+            loop: timeline.loop,
+            easing: timeline.easing,
+            autoKey: timeline.autoKey,
+          },
+          world,
+          shadingMode,
+        }),
+      }).catch(() => {
+        // Ignore when offline
+      });
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [
+    objects,
+    selectedId,
+    timeline.playing,
+    timeline.totalFrames,
+    timeline.fps,
+    timeline.loop,
+    timeline.easing,
+    timeline.autoKey,
+    world,
+    shadingMode,
+  ]);
+
+  // Firebase Auth & Cloud Scene / Animation Hydration
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      setCloudError(null);
+      if (!nextUser || !nextUser.emailVerified) {
+        setCloudScenes([]);
+        setCloudAnimations([]);
+        return;
+      }
+      try {
+        await upsertUserProfile(nextUser);
+        const [scenesList, animsList] = await Promise.all([
+          loadCloudScenes(nextUser.uid),
+          loadCloudAnimations(nextUser.uid),
+        ]);
+        setCloudScenes(scenesList);
+        setCloudAnimations(animsList);
+      } catch (err) {
+        setCloudError(err instanceof Error ? err.message : 'Unable to load cloud library.');
+      }
+    });
+    return unsub;
+  }, []);
+
+  // Debounced cloud auto-sync after user edits (never on animation frame ticks)
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified) return;
+    if (!hasUserMutatedRef.current || applyingRemoteRef.current) return;
+    const timer = window.setTimeout(() => {
+      if (!hasUserMutatedRef.current || applyingRemoteRef.current) return;
+      void saveCloudScene(user.uid, `active-scene-${user.uid}`, {
+        title: 'Current Studio Scene',
+        selectedId,
+        shadingMode,
+        timeline: {
+          ...timelineRef.current,
+          currentFrame: Math.max(1, Math.round(timelineRef.current.currentFrame)),
+        },
+        world,
+        objects,
+      })
+        .then(() => loadCloudScenes(user.uid))
+        .then((list) => setCloudScenes(list))
+        .catch(() => {
+          // Non-fatal background auto-sync skip
+        });
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [authReady, user, objects, selectedId, world, shadingMode]);
+
+  const handleSignIn = useCallback(async () => {
+    setAuthBusy(true);
+    setCloudError(null);
+    try {
+      await signInWithPopup(auth, googleAuthProvider);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Sign-in cancelled or failed.';
+      if (!msg.includes('popup-closed-by-user')) {
+        setCloudError('Could not complete Google Sign-In.');
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    setCloudError(null);
+    await signOut(auth);
+  }, []);
+
+  const handleSaveCloudScene = useCallback(
+    async (title?: string) => {
+      if (!user || !user.emailVerified) return;
+      setCloudSyncing(true);
+      setCloudError(null);
+      try {
+        const sceneTitle = title?.trim() || `Scene ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+        const sceneId = title?.trim() ? `scene-${Date.now()}` : `active-scene-${user.uid}`;
+        await saveCloudScene(user.uid, sceneId, {
+          title: sceneTitle,
+          selectedId,
+          shadingMode,
+          timeline,
+          world,
+          objects,
+        });
+        const list = await loadCloudScenes(user.uid);
+        setCloudScenes(list);
+      } catch (err) {
+        setCloudError(err instanceof Error ? err.message : 'Failed to save cloud scene.');
+      } finally {
+        setCloudSyncing(false);
+      }
+    },
+    [user, selectedId, shadingMode, timeline, world, objects]
+  );
+
+  const handleLoadCloudScene = useCallback(
+    (record: CloudSceneRecord) => {
+      triggerHaptic();
+      const normalized = normalizeObjects(record.objects);
+      const nextObjects = normalized.length > 0 ? normalized : INITIAL_SCENE_OBJECTS;
+      commitObjects(() => nextObjects);
+      setWorld({ ...INITIAL_WORLD_SETTINGS, ...(record.world ?? {}) });
+      setTimeline({ ...INITIAL_TIMELINE_STATE, ...(record.timeline ?? {}) });
+      setShadingMode(record.shadingMode ?? 'material');
+      setSelectedId(record.selectedId || nextObjects[0]?.id || null);
+      setInteractionMode('object');
+    },
+    [commitObjects]
+  );
+
+  const handleDeleteCloudScene = useCallback(
+    async (sceneId: string) => {
+      if (!user) return;
+      setCloudError(null);
+      try {
+        await deleteCloudScene(sceneId);
+        setCloudScenes((prev) => prev.filter((s) => s.id !== sceneId));
+      } catch (err) {
+        setCloudError(err instanceof Error ? err.message : 'Failed to delete cloud scene.');
+      }
+    },
+    [user]
+  );
+
+  const handleSaveCloudAnimation = useCallback(
+    async (name?: string) => {
+      if (!user || !user.emailVerified) return;
+      setCloudSyncing(true);
+      setCloudError(null);
+      try {
+        const doc = exportAnimationClipDocument(objects, selectedId, timeline);
+        if (name?.trim()) doc.name = name.trim();
+        await saveCloudAnimation(user.uid, `anim-${Date.now()}`, doc);
+        const list = await loadCloudAnimations(user.uid);
+        setCloudAnimations(list);
+      } catch (err) {
+        setCloudError(err instanceof Error ? err.message : 'Failed to save animation clip.');
+      } finally {
+        setCloudSyncing(false);
+      }
+    },
+    [user, objects, selectedId, timeline]
+  );
+
+  const handleLoadCloudAnimation = useCallback(
+    (record: CloudAnimationRecord) => {
+      triggerHaptic();
+      commitObjects((prev) =>
+        prev.map((o) => {
+          const byName = record.tracks.find(
+            (t) => t.objectName.trim().toLowerCase() === o.name.trim().toLowerCase()
+          );
+          if (byName) return { ...o, keyframes: byName.keyframes };
+          if (o.id === selectedId && record.tracks[0]) {
+            return { ...o, keyframes: record.tracks[0].keyframes };
+          }
+          return o;
+        })
+      );
+      setTimeline((prev) => ({
+        ...prev,
+        fps: record.fps,
+        totalFrames: record.totalFrames,
+        easing: record.easing,
+        currentFrame: 1,
+        playing: true,
+      }));
+    },
+    [selectedId, commitObjects]
+  );
+
+  const handleDeleteCloudAnimation = useCallback(
+    async (animId: string) => {
+      if (!user) return;
+      setCloudError(null);
+      try {
+        await deleteCloudAnimation(animId);
+        setCloudAnimations((prev) => prev.filter((a) => a.id !== animId));
+      } catch (err) {
+        setCloudError(err instanceof Error ? err.message : 'Failed to delete animation clip.');
+      }
+    },
+    [user]
+  );
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -648,17 +1330,35 @@ export function App() {
 
   const modeLabel =
     interactionMode === 'sculpt'
-      ? 'Sculpt Mode'
+      ? 'Sculpt'
       : interactionMode === 'edit'
-      ? 'Edit Mode'
-      : 'Object Mode';
+      ? 'Shape'
+      : 'Move';
 
   return (
     <div className="relative flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#161618] text-zinc-100">
       <TopBar
         shadingMode={shadingMode}
+        isRecording={isRecording}
+        recordingSeconds={recordingSeconds}
+        user={
+          user
+            ? {
+                uid: user.uid,
+                displayName: user.displayName,
+                email: user.email,
+              }
+            : null
+        }
+        authBusy={authBusy}
+        onSignIn={() => void handleSignIn()}
+        onSignOut={() => void handleSignOut()}
         onChangeShading={setShadingMode}
         onCameraPreset={handleCameraPreset}
+        onCapturePhoto={handleCapturePhoto}
+        onToggleVideoRecord={handleToggleVideoRecord}
+        onRecordAnimationVideo={handleRecordAnimationVideo}
+        onExportAnimationJSON={handleExportAnimationJSON}
         onExportPNG={() => viewportRef.current?.exportPNG()}
         onExportGLB={() => viewportRef.current?.exportGLB()}
         onExportOBJ={() => viewportRef.current?.exportOBJ()}
@@ -689,6 +1389,11 @@ export function App() {
           onTimelineFrameUpdate={handleTimelineFrameUpdate}
           onTimelinePlayingChange={handleTimelinePlayingChange}
           onStatsChange={setStats}
+          onMediaCaptured={handleMediaCaptured}
+          onRecordingStateChange={(recording, elapsedSec) => {
+            setIsRecording(recording);
+            setRecordingSeconds(elapsedSec);
+          }}
         />
 
         {/* Top-Left Telemetry + Quick Touch Mode Switcher */}
@@ -716,8 +1421,8 @@ export function App() {
           >
             {(
               [
-                { id: 'object', label: 'Obj' },
-                { id: 'edit', label: 'Edit' },
+                { id: 'object', label: 'Move' },
+                { id: 'edit', label: 'Shape' },
                 { id: 'sculpt', label: 'Sculpt' },
               ] as const
             ).map((m) => {
@@ -814,6 +1519,11 @@ export function App() {
         snapEnabled={snapEnabled}
         world={world}
         timeline={timeline}
+        captures={captures}
+        isRecording={isRecording}
+        recordingSeconds={recordingSeconds}
+        copiedPose={copiedPose}
+        mcpStatus={mcpStatus}
         canUndo={past.length > 0}
         canRedo={future.length > 0}
         onUndo={handleUndo}
@@ -859,9 +1569,37 @@ export function App() {
         onUpdateTimeline={handleUpdateTimeline}
         onInsertKeyframe={handleInsertKeyframe}
         onDeleteKeyframe={handleDeleteKeyframe}
+        onApplyAnimationPreset={handleApplyAnimationPreset}
+        onReverseAnimation={handleReverseAnimation}
+        onScaleAnimationSpeed={handleScaleAnimationSpeed}
+        onClearObjectAnimation={handleClearObjectAnimation}
+        onCopyCurrentPose={handleCopyCurrentPose}
+        onPastePoseAtFrame={handlePastePoseAtFrame}
+        onExportAnimationJSON={handleExportAnimationJSON}
+        onImportAnimationJSON={handleImportAnimationJSON}
+        onExportAnimatedGLB={() => viewportRef.current?.exportGLB()}
+        onCapturePhoto={handleCapturePhoto}
+        onToggleVideoRecord={handleToggleVideoRecord}
+        onRecordAnimationVideo={handleRecordAnimationVideo}
+        onDeleteCapture={handleDeleteCapture}
+        onTestMcpAgent={handleTestMcpAgent}
+        onRefreshMcpInfo={refreshMcpInfo}
         onUpdateWorld={handleUpdateWorld}
         onApplyLightingPreset={handleApplyLightingPreset}
         onCameraPreset={handleCameraPreset}
+        isSignedIn={Boolean(user && user.emailVerified)}
+        authBusy={authBusy}
+        cloudScenes={cloudScenes}
+        cloudAnimations={cloudAnimations}
+        cloudSyncing={cloudSyncing}
+        cloudError={cloudError}
+        onSignIn={() => void handleSignIn()}
+        onSaveCloudScene={handleSaveCloudScene}
+        onLoadCloudScene={handleLoadCloudScene}
+        onDeleteCloudScene={handleDeleteCloudScene}
+        onSaveCloudAnimation={handleSaveCloudAnimation}
+        onLoadCloudAnimation={handleLoadCloudAnimation}
+        onDeleteCloudAnimation={handleDeleteCloudAnimation}
       />
     </div>
   );

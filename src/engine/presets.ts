@@ -37,12 +37,12 @@ export const DEFAULT_PROPORTIONAL_EDIT: ProportionalEditSettings = {
 };
 
 export const INITIAL_TIMELINE_STATE: TimelineState = {
-  playing: false,
+  playing: true,
   currentFrame: 1,
   totalFrames: 120,
   fps: 24,
   loop: true,
-  easing: 'smooth',
+  easing: 'linear',
 };
 
 export const MATERIAL_PRESETS: Array<{ label: string; config: Partial<MaterialConfig> }> = [
@@ -172,6 +172,9 @@ export const PRIMITIVE_CATALOG: Array<{
   label: string;
   defaultColor: string;
 }> = [
+  { type: 'cow', label: 'Dairy Cow', defaultColor: '#f8fafc' },
+  { type: 'police_car', label: 'Police Car', defaultColor: '#18181b' },
+  { type: 'highway', label: 'Highway Track', defaultColor: '#27272a' },
   { type: 'suzanne', label: 'Suzanne Bust', defaultColor: '#e87d0d' },
   { type: 'cube', label: 'Bevel Cube', defaultColor: '#a1a1aa' },
   { type: 'uv_sphere', label: 'UV Sphere', defaultColor: '#60a5fa' },
@@ -188,7 +191,180 @@ export const PRIMITIVE_CATALOG: Array<{
   { type: 'spot_light', label: 'Spot Light', defaultColor: '#93c5fd' },
 ];
 
-export const INITIAL_SCENE_OBJECTS: SceneObjectData[] = [
+function buildOvalChaseKeyframes(options: {
+  phaseOffset: number;
+  baseLane: number;
+  weaveAmp: number;
+  weaveCycles: number;
+  hopAmp: number;
+  hopCycles: number;
+  bankDeg: number;
+  scale: [number, number, number];
+}) {
+  const frames = [1, 11, 21, 31, 41, 51, 61, 71, 81, 91, 101, 111, 120];
+  let prevYaw = 0;
+
+  return frames.map((frame, idx) => {
+    const t = frame === 120 ? 1 : (frame - 1) / 119;
+    const theta = options.phaseOffset + t * Math.PI * 2;
+    const lane =
+      options.baseLane + Math.sin(t * options.weaveCycles * Math.PI * 2) * options.weaveAmp;
+    const rx = 5.4 + lane;
+    const rz = 3.2 + lane * 0.72;
+
+    const x = Number((Math.cos(theta) * rx).toFixed(2));
+    const z = Number((Math.sin(theta) * rz).toFixed(2));
+    const y = Number(
+      (0.08 + Math.abs(Math.sin(t * options.hopCycles * Math.PI * 2)) * options.hopAmp).toFixed(2)
+    );
+
+    const dx = -Math.sin(theta) * rx;
+    const dz = Math.cos(theta) * rz;
+    let yaw = (Math.atan2(dx, dz) * 180) / Math.PI;
+    if (idx === 0) {
+      prevYaw = yaw;
+    } else {
+      while (yaw > prevYaw + 180) yaw -= 360;
+      while (yaw < prevYaw - 180) yaw += 360;
+      prevYaw = yaw;
+    }
+
+    const roll = Number(
+      (Math.sin(t * Math.PI * 2 + options.phaseOffset) * options.bankDeg).toFixed(1)
+    );
+    return {
+      frame,
+      position: [x, y, z] as [number, number, number],
+      rotation: [0, Number(yaw.toFixed(1)), roll] as [number, number, number],
+      scale: [...options.scale] as [number, number, number],
+    };
+  });
+}
+
+function baseMaterial(overrides: Partial<MaterialConfig> = {}): MaterialConfig {
+  return {
+    color: '#a1a1aa',
+    metalness: 0.35,
+    roughness: 0.38,
+    clearcoat: 0.25,
+    transmission: 0,
+    ior: 1.5,
+    emissive: '#000000',
+    emissiveIntensity: 0,
+    flatShading: false,
+    wireframeOverlay: false,
+    textureType: 'none',
+    textureRepeat: 2,
+    bumpScale: 0.02,
+    ...overrides,
+  };
+}
+
+export const COW_CHASE_OBJECTS: SceneObjectData[] = [
+  {
+    id: 'obj-highway',
+    name: 'Highway Loop',
+    primitive: 'highway',
+    visible: true,
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    material: baseMaterial({ color: '#27272a', metalness: 0.1, roughness: 0.85, clearcoat: 0.05 }),
+    modifiers: { ...DEFAULT_MODIFIERS, subdivision: 1 },
+  },
+  {
+    id: 'obj-cow',
+    name: 'Runaway Cow',
+    primitive: 'cow',
+    visible: true,
+    position: [5.4, 0.08, 0],
+    rotation: [0, 0, 0],
+    scale: [1.15, 1.15, 1.15],
+    material: baseMaterial({ color: '#f8fafc', metalness: 0.04, roughness: 0.62, clearcoat: 0.1 }),
+    modifiers: { ...DEFAULT_MODIFIERS, subdivision: 1 },
+    keyframes: buildOvalChaseKeyframes({
+      phaseOffset: 0,
+      baseLane: 0,
+      weaveAmp: 0.55,
+      weaveCycles: 4,
+      hopAmp: 0.26,
+      hopCycles: 6,
+      bankDeg: 8,
+      scale: [1.15, 1.15, 1.15],
+    }),
+  },
+  {
+    id: 'obj-police-1',
+    name: 'Police Cruiser 1',
+    primitive: 'police_car',
+    visible: true,
+    position: [4.1, 0.08, -1.9],
+    rotation: [0, -35, 0],
+    scale: [0.95, 0.95, 0.95],
+    material: baseMaterial({ color: '#18181b', metalness: 0.6, roughness: 0.2, clearcoat: 0.92 }),
+    modifiers: { ...DEFAULT_MODIFIERS, subdivision: 1 },
+    keyframes: buildOvalChaseKeyframes({
+      phaseOffset: -0.62,
+      baseLane: -0.35,
+      weaveAmp: 0.35,
+      weaveCycles: 3,
+      hopAmp: 0.03,
+      hopCycles: 4,
+      bankDeg: 7,
+      scale: [0.95, 0.95, 0.95],
+    }),
+  },
+  {
+    id: 'obj-police-2',
+    name: 'Police Cruiser 2',
+    primitive: 'police_car',
+    visible: true,
+    position: [2.2, 0.08, -3.4],
+    rotation: [0, -68, 0],
+    scale: [0.95, 0.95, 0.95],
+    material: baseMaterial({ color: '#18181b', metalness: 0.6, roughness: 0.2, clearcoat: 0.92 }),
+    modifiers: { ...DEFAULT_MODIFIERS, subdivision: 1 },
+    keyframes: buildOvalChaseKeyframes({
+      phaseOffset: -1.16,
+      baseLane: 0.55,
+      weaveAmp: 0.25,
+      weaveCycles: 2,
+      hopAmp: 0.02,
+      hopCycles: 4,
+      bankDeg: 6,
+      scale: [0.95, 0.95, 0.95],
+    }),
+  },
+  {
+    id: 'obj-chase-light',
+    name: 'Chopper Spotlight',
+    primitive: 'spot_light',
+    visible: true,
+    position: [3.2, 5.8, 0.4],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    material: baseMaterial({
+      color: '#fef08a',
+      emissive: '#fef08a',
+      emissiveIntensity: 1,
+      lightIntensity: 28,
+      lightDistance: 24,
+    }),
+    modifiers: { ...DEFAULT_MODIFIERS },
+    keyframes: buildOvalChaseKeyframes({
+      phaseOffset: -0.1,
+      baseLane: -1.4,
+      weaveAmp: 0.2,
+      weaveCycles: 2,
+      hopAmp: 0.1,
+      hopCycles: 2,
+      bankDeg: 0,
+      scale: [1, 1, 1],
+    }).map((k) => ({ ...k, position: [k.position[0], 5.6, k.position[2]] })),
+  },
+];
+
+export const SUZANNE_STUDIO_OBJECTS: SceneObjectData[] = [
   {
     id: 'obj-turntable',
     name: 'Studio Turntable',
@@ -197,21 +373,7 @@ export const INITIAL_SCENE_OBJECTS: SceneObjectData[] = [
     position: [0, 0, 0],
     rotation: [0, 0, 0],
     scale: [1, 1, 1],
-    material: {
-      color: '#e87d0d',
-      metalness: 0.78,
-      roughness: 0.26,
-      clearcoat: 0.4,
-      transmission: 0,
-      ior: 1.5,
-      emissive: '#000000',
-      emissiveIntensity: 0,
-      flatShading: false,
-      wireframeOverlay: false,
-      textureType: 'none',
-      textureRepeat: 2,
-      bumpScale: 0.02,
-    },
+    material: baseMaterial({ color: '#e87d0d', metalness: 0.78, roughness: 0.26, clearcoat: 0.4 }),
     modifiers: { ...DEFAULT_MODIFIERS, subdivision: 1, bevel: 0.05 },
   },
   {
@@ -222,21 +384,7 @@ export const INITIAL_SCENE_OBJECTS: SceneObjectData[] = [
     position: [0, 0.18, 0],
     rotation: [0, 0, 0],
     scale: [1, 1, 1],
-    material: {
-      color: '#e87d0d',
-      metalness: 0.35,
-      roughness: 0.36,
-      clearcoat: 0.45,
-      transmission: 0,
-      ior: 1.5,
-      emissive: '#000000',
-      emissiveIntensity: 0,
-      flatShading: false,
-      wireframeOverlay: false,
-      textureType: 'none',
-      textureRepeat: 2,
-      bumpScale: 0.02,
-    },
+    material: baseMaterial({ color: '#e87d0d', metalness: 0.35, roughness: 0.36, clearcoat: 0.45 }),
     modifiers: { ...DEFAULT_MODIFIERS, subdivision: 1 },
     keyframes: [
       { frame: 1, position: [0, 0.18, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
@@ -252,21 +400,13 @@ export const INITIAL_SCENE_OBJECTS: SceneObjectData[] = [
     position: [-2.15, 0, -0.55],
     rotation: [0, 28, 0],
     scale: [0.85, 0.85, 0.85],
-    material: {
+    material: baseMaterial({
       color: '#9ca3af',
       metalness: 0.65,
       roughness: 0.28,
       clearcoat: 0.3,
-      transmission: 0,
-      ior: 1.5,
-      emissive: '#000000',
-      emissiveIntensity: 0,
-      flatShading: false,
-      wireframeOverlay: false,
       textureType: 'brushed',
-      textureRepeat: 2,
-      bumpScale: 0.02,
-    },
+    }),
     modifiers: { ...DEFAULT_MODIFIERS, subdivision: 1, bevel: 0.1 },
   },
   {
@@ -277,33 +417,21 @@ export const INITIAL_SCENE_OBJECTS: SceneObjectData[] = [
     position: [2.15, 0, -0.45],
     rotation: [0, -24, 0],
     scale: [0.8, 0.8, 0.8],
-    material: {
-      color: '#60a5fa',
-      metalness: 0.5,
-      roughness: 0.22,
-      clearcoat: 0.8,
-      transmission: 0,
-      ior: 1.5,
-      emissive: '#000000',
-      emissiveIntensity: 0,
-      flatShading: false,
-      wireframeOverlay: false,
-      textureType: 'none',
-      textureRepeat: 2,
-      bumpScale: 0.02,
-    },
+    material: baseMaterial({ color: '#60a5fa', metalness: 0.5, roughness: 0.22, clearcoat: 0.8 }),
     modifiers: { ...DEFAULT_MODIFIERS, subdivision: 1 },
   },
 ];
 
+export const INITIAL_SCENE_OBJECTS: SceneObjectData[] = COW_CHASE_OBJECTS;
+
 export const INITIAL_WORLD_SETTINGS: WorldSettings = {
-  lightingPreset: 'studio',
-  keyIntensity: 2.4,
+  lightingPreset: 'golden',
+  keyIntensity: 2.8,
   rimIntensity: 1.4,
-  exposure: 1.1,
-  fov: 42,
-  showGrid: true,
-  showAxes: true,
+  exposure: 1.15,
+  fov: 45,
+  showGrid: false,
+  showAxes: false,
   bgTone: 'dark',
   turntableSpin: false,
   turntableRpm: 6,
@@ -370,18 +498,36 @@ export interface SceneTemplate {
   label: string;
   shadingMode: ShadingMode;
   selectedId: string;
+  autoPlay?: boolean;
   objects: SceneObjectData[];
   world: WorldSettings;
 }
 
 export const SCENE_TEMPLATES: SceneTemplate[] = [
   {
+    id: 'cow_chase',
+    label: 'Cow Police Chase',
+    shadingMode: 'material',
+    selectedId: 'obj-cow',
+    autoPlay: true,
+    objects: COW_CHASE_OBJECTS,
+    world: INITIAL_WORLD_SETTINGS,
+  },
+  {
     id: 'studio',
     label: 'Suzanne Studio',
     shadingMode: 'material',
     selectedId: 'obj-suzanne',
-    objects: INITIAL_SCENE_OBJECTS,
-    world: INITIAL_WORLD_SETTINGS,
+    autoPlay: true,
+    objects: SUZANNE_STUDIO_OBJECTS,
+    world: {
+      ...INITIAL_WORLD_SETTINGS,
+      lightingPreset: 'studio',
+      keyIntensity: 2.4,
+      rimIntensity: 1.4,
+      showGrid: true,
+      showAxes: true,
+    },
   },
   {
     id: 'sculpt_clay',

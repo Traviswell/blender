@@ -8,6 +8,7 @@ import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
 import { STLExporter } from 'three/addons/exporters/STLExporter.js';
 import {
   CameraPreset,
+  CapturedMediaItem,
   InteractionMode,
   ProportionalEditSettings,
   SceneObjectData,
@@ -49,6 +50,9 @@ import { evaluateKeyframesAtFrame } from '../engine/animationEngine';
 export interface ViewportHandle {
   setCameraPreset: (preset: CameraPreset | 'frame') => void;
   exportPNG: () => void;
+  capturePhoto: (autoDownload?: boolean) => Promise<CapturedMediaItem | null>;
+  startVideoRecording: (mode: 'manual' | 'animation') => boolean;
+  stopVideoRecording: () => void;
   exportGLB: () => void;
   exportOBJ: () => void;
   exportSTL: () => void;
@@ -82,6 +86,8 @@ interface ViewportCanvasProps {
   onTimelineFrameUpdate: (frame: number) => void;
   onTimelinePlayingChange: (playing: boolean) => void;
   onStatsChange: (stats: SceneStats) => void;
+  onMediaCaptured?: (item: CapturedMediaItem) => void;
+  onRecordingStateChange?: (recording: boolean, elapsedSec: number) => void;
 }
 
 const _camTargetPos = new THREE.Vector3();
@@ -113,6 +119,42 @@ function detectSoftwareWebGL(): boolean {
   }
 }
 
+function applySubPartAnimation(group: THREE.Group, frame: number) {
+  const redOn = Math.sin(frame * 0.95) >= 0;
+  group.traverse((child) => {
+    const role = child.userData.animRole as string | undefined;
+    if (!role) return;
+    if (role === 'leg_fl') {
+      child.rotation.x = Math.sin(frame * 0.72) * 0.62;
+    } else if (role === 'leg_fr') {
+      child.rotation.x = Math.sin(frame * 0.72 + 0.55) * 0.62;
+    } else if (role === 'leg_bl') {
+      child.rotation.x = -Math.sin(frame * 0.72) * 0.62;
+    } else if (role === 'leg_br') {
+      child.rotation.x = -Math.sin(frame * 0.72 + 0.55) * 0.62;
+    } else if (role === 'cow_tail') {
+      child.rotation.z = Math.sin(frame * 0.95) * 0.45;
+    } else if (role === 'cow_head') {
+      child.rotation.y = Math.sin(frame * 0.35) * 0.22;
+      child.rotation.x = Math.cos(frame * 0.72) * 0.08;
+    } else if (role === 'wheel') {
+      child.rotation.x = frame * 0.78;
+    } else if (role === 'siren_red') {
+      child.scale.setScalar(redOn ? 1.2 : 0.95);
+      const mat = (child as THREE.Mesh).material as THREE.MeshStandardMaterial;
+      if (mat && 'emissiveIntensity' in mat) {
+        mat.emissiveIntensity = redOn ? 4.4 : 0.25;
+      }
+    } else if (role === 'siren_blue') {
+      child.scale.setScalar(!redOn ? 1.2 : 0.95);
+      const mat = (child as THREE.Mesh).material as THREE.MeshStandardMaterial;
+      if (mat && 'emissiveIntensity' in mat) {
+        mat.emissiveIntensity = !redOn ? 4.4 : 0.25;
+      }
+    }
+  });
+}
+
 export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
   (
     {
@@ -134,6 +176,8 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       onTimelineFrameUpdate,
       onTimelinePlayingChange,
       onStatsChange,
+      onMediaCaptured,
+      onRecordingStateChange,
     },
     ref
   ) => {
@@ -159,6 +203,8 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       onTimelineFrameUpdate,
       onTimelinePlayingChange,
       onStatsChange,
+      onMediaCaptured,
+      onRecordingStateChange,
     });
     propsRef.current = {
       objects,
@@ -179,7 +225,21 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       onTimelineFrameUpdate,
       onTimelinePlayingChange,
       onStatsChange,
+      onMediaCaptured,
+      onRecordingStateChange,
     };
+
+    const recorderRef = useRef<{
+      recorder: MediaRecorder;
+      chunks: BlobPart[];
+      mimeType: string;
+      startedAt: number;
+      timerId: number;
+      autoStopId: number | null;
+      restoreVisibility: () => void;
+      autoTurntable: boolean;
+    } | null>(null);
+    const forcePlayheadFrameRef = useRef<number | null>(null);
 
     const engineRef = useRef<{
       scene: THREE.Scene;
@@ -221,6 +281,7 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
       const renderer = new THREE.WebGLRenderer({
         antialias: !isSoftwareGl,
         powerPreference: 'high-performance',
+        preserveDrawingBuffer: true,
       });
       renderer.setSize(width, height);
       renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
@@ -265,7 +326,8 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         0.1,
         150
       );
-      camera.position.set(4.8, 3.6, 5.8);
+      const hasWideTrack = propsRef.current.objects.some((o) => o.primitive === 'highway');
+      camera.position.set(hasWideTrack ? 7.6 : 4.8, hasWideTrack ? 5.8 : 3.6, hasWideTrack ? 10.6 : 5.8);
 
       const rig = LIGHTING_RIG_PRESETS[propsRef.current.world.lightingPreset];
       const hemiLight = new THREE.HemisphereLight(rig.skyColor, rig.groundColor, 0.7);
@@ -388,14 +450,18 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         frameId = window.setTimeout(poll, 5);
       }
 
+
       function applyFrameTransforms(frame: number) {
         const eng = engineRef.current;
         if (!eng) return;
         const rad = THREE.MathUtils.degToRad;
         propsRef.current.objects.forEach((obj) => {
-          if (!obj.keyframes || obj.keyframes.length === 0) return;
           const group = eng.meshMap.get(obj.id);
           if (!group) return;
+          if (obj.primitive === 'cow' || obj.primitive === 'police_car') {
+            applySubPartAnimation(group, frame);
+          }
+          if (!obj.keyframes || obj.keyframes.length === 0) return;
           const easing = propsRef.current.timeline.easing ?? 'smooth';
           const evalResult = evaluateKeyframesAtFrame(obj.keyframes, frame, easing);
           if (evalResult) {
@@ -422,6 +488,11 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           lastTime = now;
 
           const tl = propsRef.current.timeline;
+          if (forcePlayheadFrameRef.current !== null) {
+            animFloatFrame = forcePlayheadFrameRef.current;
+            lastNotifiedFrame = Math.round(animFloatFrame);
+            forcePlayheadFrameRef.current = null;
+          }
           if (tl.playing) {
             animFloatFrame += dt * tl.fps;
             let stoppedAtEnd = false;
@@ -449,8 +520,11 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
             lastNotifiedFrame = tl.currentFrame;
           }
 
-          if (propsRef.current.world.turntableSpin) {
-            const radPerSec = (propsRef.current.world.turntableRpm * Math.PI * 2) / 60;
+          if (propsRef.current.world.turntableSpin || recorderRef.current?.autoTurntable) {
+            const rpm = recorderRef.current?.autoTurntable
+              ? 15
+              : propsRef.current.world.turntableRpm;
+            const radPerSec = (rpm * Math.PI * 2) / 60;
             userRoot.rotation.y += radPerSec * dt;
             renderDirty = true;
           }
@@ -886,6 +960,16 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         orbit.dispose();
         userRoot.children.forEach((child) => disposeObjectHierarchy(child));
         envTexture.dispose();
+        if (recorderRef.current) {
+          clearInterval(recorderRef.current.timerId);
+          if (recorderRef.current.autoStopId !== null) {
+            clearTimeout(recorderRef.current.autoStopId);
+          }
+          if (recorderRef.current.recorder.state !== 'inactive') {
+            recorderRef.current.recorder.stop();
+          }
+          recorderRef.current = null;
+        }
         renderer.dispose();
         engineRef.current = null;
       };
@@ -978,6 +1062,9 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         }
 
         group.visible = objData.visible;
+        if (!timeline.playing && (objData.primitive === 'cow' || objData.primitive === 'police_car')) {
+          applySubPartAnimation(group, timeline.currentFrame);
+        }
         // Apply animated keyframe state if scrubbing/playing and keyframes exist
         if (objData.keyframes && objData.keyframes.length > 0) {
           if (timeline.playing) {
@@ -1031,7 +1118,8 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
           targetGroup &&
           targetGroup.visible &&
           interactionMode === 'object' &&
-          transformMode !== 'select'
+          transformMode !== 'select' &&
+          !timeline.playing
         ) {
           if (engine.gizmo.object !== targetGroup) {
             engine.gizmo.attach(targetGroup);
@@ -1123,15 +1211,28 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
             }
           }
         }
-        const look = new THREE.Vector3(0, 0.75, 0);
+        const hasWideTrack = propsRef.current.objects.some((o) => o.primitive === 'highway');
+        const look = new THREE.Vector3(0, hasWideTrack ? 0.45 : 0.75, 0);
         if (preset === 'front') {
-          engine.startCameraTransition(new THREE.Vector3(0, 0.9, 6.8), look);
+          engine.startCameraTransition(
+            new THREE.Vector3(0, hasWideTrack ? 2.2 : 0.9, hasWideTrack ? 12.2 : 6.8),
+            look
+          );
         } else if (preset === 'right') {
-          engine.startCameraTransition(new THREE.Vector3(6.8, 0.9, 0), look);
+          engine.startCameraTransition(
+            new THREE.Vector3(hasWideTrack ? 12.8 : 6.8, hasWideTrack ? 2.2 : 0.9, 0),
+            look
+          );
         } else if (preset === 'top') {
-          engine.startCameraTransition(new THREE.Vector3(0, 8.2, 0.05), new THREE.Vector3(0, 0, 0));
+          engine.startCameraTransition(
+            new THREE.Vector3(0, hasWideTrack ? 13.5 : 8.2, 0.05),
+            new THREE.Vector3(0, 0, 0)
+          );
         } else {
-          engine.startCameraTransition(new THREE.Vector3(4.8, 3.6, 5.8), look);
+          engine.startCameraTransition(
+            new THREE.Vector3(hasWideTrack ? 7.6 : 4.8, hasWideTrack ? 5.8 : 3.6, hasWideTrack ? 10.6 : 5.8),
+            look
+          );
         }
       },
       exportPNG: () => {
@@ -1173,6 +1274,224 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
         a.download = 'blender-render.png';
         a.click();
       },
+      capturePhoto: async (autoDownload = true) => {
+        const engine = engineRef.current;
+        if (!engine) return null;
+        const gizmoHelper = engine.gizmo.getHelper();
+        const prevGizmoVis = gizmoHelper.visible;
+        const prevBrushVis = engine.brushRing.visible;
+        const prevCursorVis = engine.vertexCursor.visible;
+        const prevOverlayVis = engine.vertexOverlay?.visible ?? false;
+        const hiddenHelpers: THREE.Object3D[] = [];
+
+        gizmoHelper.visible = false;
+        engine.brushRing.visible = false;
+        engine.vertexCursor.visible = false;
+        if (engine.vertexOverlay) engine.vertexOverlay.visible = false;
+        engine.userRoot.traverse((child) => {
+          if (child.userData.isHelper && child.visible) {
+            child.visible = false;
+            hiddenHelpers.push(child);
+          }
+        });
+
+        engine.renderer.render(engine.scene, engine.camera);
+
+        const blob = await new Promise<Blob | null>((resolve) =>
+          engine.renderer.domElement.toBlob((b) => resolve(b), 'image/png')
+        );
+
+        gizmoHelper.visible = prevGizmoVis;
+        engine.brushRing.visible = prevBrushVis;
+        engine.vertexCursor.visible = prevCursorVis;
+        if (engine.vertexOverlay) engine.vertexOverlay.visible = prevOverlayVis;
+        hiddenHelpers.forEach((h) => {
+          h.visible = true;
+        });
+        engine.requestRender();
+
+        if (!blob) return null;
+        const url = URL.createObjectURL(blob);
+        const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const item: CapturedMediaItem = {
+          id: `photo-${Date.now()}`,
+          kind: 'photo',
+          title: `Studio Photo ${ts.slice(11)}`,
+          url,
+          blob,
+          mimeType: 'image/png',
+          sizeBytes: blob.size,
+          createdAt: Date.now(),
+        };
+        if (autoDownload) {
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `blender-photo-${ts}.png`;
+          a.click();
+        }
+        propsRef.current.onMediaCaptured?.(item);
+        return item;
+      },
+      startVideoRecording: (mode) => {
+        const engine = engineRef.current;
+        if (!engine || recorderRef.current) return false;
+        const canvas = engine.renderer.domElement as HTMLCanvasElement & {
+          captureStream?: (frameRate?: number) => MediaStream;
+        };
+        if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
+          return false;
+        }
+
+        const gizmoHelper = engine.gizmo.getHelper();
+        const prevGizmoVis = gizmoHelper.visible;
+        const prevBrushVis = engine.brushRing.visible;
+        const prevCursorVis = engine.vertexCursor.visible;
+        const prevOverlayVis = engine.vertexOverlay?.visible ?? false;
+        const hiddenHelpers: THREE.Object3D[] = [];
+
+        gizmoHelper.visible = false;
+        engine.brushRing.visible = false;
+        engine.vertexCursor.visible = false;
+        if (engine.vertexOverlay) engine.vertexOverlay.visible = false;
+        engine.userRoot.traverse((child) => {
+          if (child.userData.isHelper && child.visible) {
+            child.visible = false;
+            hiddenHelpers.push(child);
+          }
+        });
+
+        const restoreVisibility = () => {
+          gizmoHelper.visible = prevGizmoVis;
+          engine.brushRing.visible = prevBrushVis;
+          engine.vertexCursor.visible = prevCursorVis;
+          if (engine.vertexOverlay) engine.vertexOverlay.visible = prevOverlayVis;
+          hiddenHelpers.forEach((h) => {
+            h.visible = true;
+          });
+          engine.requestRender();
+        };
+
+        const fps = Math.max(15, Math.min(30, propsRef.current.timeline.fps || 24));
+        const stream = canvas.captureStream(fps);
+        const candidates = [
+          'video/mp4;codecs=avc1',
+          'video/webm;codecs=vp9',
+          'video/webm;codecs=vp8',
+          'video/webm',
+        ];
+        const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? 'video/webm';
+
+        let recorder: MediaRecorder;
+        try {
+          recorder = new MediaRecorder(stream, {
+            mimeType,
+            videoBitsPerSecond: 4_500_000,
+          });
+        } catch {
+          recorder = new MediaRecorder(stream);
+        }
+
+        const chunks: BlobPart[] = [];
+        const startedAt = Date.now();
+        const hasAnimatedObjects = propsRef.current.objects.some(
+          (o) => o.keyframes && o.keyframes.length > 0
+        );
+        const autoTurntable = mode === 'animation' && !hasAnimatedObjects;
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+
+        recorder.onstop = () => {
+          const active = recorderRef.current;
+          if (active) {
+            clearInterval(active.timerId);
+            if (active.autoStopId !== null) clearTimeout(active.autoStopId);
+          }
+          recorderRef.current = null;
+          restoreVisibility();
+          stream.getTracks().forEach((t) => t.stop());
+          if (autoTurntable && !propsRef.current.world.turntableSpin) {
+            engine.userRoot.rotation.y = 0;
+          }
+          if (mode === 'animation' && hasAnimatedObjects) {
+            propsRef.current.onTimelinePlayingChange(false);
+          }
+          const durationSec = Math.max(0.5, (Date.now() - startedAt) / 1000);
+          propsRef.current.onRecordingStateChange?.(false, 0);
+
+          const finalMime = recorder.mimeType || mimeType || 'video/webm';
+          const blob = new Blob(chunks, { type: finalMime });
+          if (blob.size > 0) {
+            const url = URL.createObjectURL(blob);
+            const ext = finalMime.includes('mp4') ? 'mp4' : 'webm';
+            const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+            const item: CapturedMediaItem = {
+              id: `video-${Date.now()}`,
+              kind: 'video',
+              title: `Studio Video ${ts.slice(11)}`,
+              url,
+              blob,
+              mimeType: finalMime,
+              sizeBytes: blob.size,
+              createdAt: Date.now(),
+              durationSec: Number(durationSec.toFixed(1)),
+            };
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `blender-video-${ts}.${ext}`;
+            a.click();
+            propsRef.current.onMediaCaptured?.(item);
+          }
+        };
+
+        const timerId = window.setInterval(() => {
+          const elapsed = (Date.now() - startedAt) / 1000;
+          propsRef.current.onRecordingStateChange?.(true, elapsed);
+        }, 250);
+
+        let autoStopId: number | null = null;
+        if (mode === 'animation') {
+          if (hasAnimatedObjects) {
+            forcePlayheadFrameRef.current = 1;
+            propsRef.current.onTimelineFrameUpdate(1);
+            propsRef.current.onTimelinePlayingChange(true);
+            const clipMs = Math.min(
+              20_000,
+              Math.max(1500, (propsRef.current.timeline.totalFrames / fps) * 1000 + 180)
+            );
+            autoStopId = window.setTimeout(() => {
+              if (recorder.state !== 'inactive') recorder.stop();
+            }, clipMs);
+          } else {
+            autoStopId = window.setTimeout(() => {
+              if (recorder.state !== 'inactive') recorder.stop();
+            }, 4100);
+          }
+        }
+
+        recorderRef.current = {
+          recorder,
+          chunks,
+          mimeType,
+          startedAt,
+          timerId,
+          autoStopId,
+          restoreVisibility,
+          autoTurntable,
+        };
+
+        recorder.start(200);
+        propsRef.current.onRecordingStateChange?.(true, 0);
+        engine.requestRender();
+        return true;
+      },
+      stopVideoRecording: () => {
+        const active = recorderRef.current;
+        if (active && active.recorder.state !== 'inactive') {
+          active.recorder.stop();
+        }
+      },
       exportGLB: () => {
         const engine = engineRef.current;
         if (!engine) return;
@@ -1188,6 +1507,46 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
             h.visible = true;
           });
         };
+
+        // Build real Three.js AnimationClips from keyframed scene objects
+        const fps = Math.max(6, propsRef.current.timeline.fps || 24);
+        const tracks: THREE.KeyframeTrack[] = [];
+        const tempQuat = new THREE.Quaternion();
+        const tempEuler = new THREE.Euler();
+        const degToRad = THREE.MathUtils.degToRad;
+
+        propsRef.current.objects.forEach((objData) => {
+          if (!objData.keyframes || objData.keyframes.length === 0) return;
+          const group = engine.meshMap.get(objData.id);
+          if (!group) return;
+          const sorted = [...objData.keyframes].sort((a, b) => a.frame - b.frame);
+          const times = sorted.map((k) => Number(Math.max(0, (k.frame - 1) / fps).toFixed(4)));
+          const posVals: number[] = [];
+          const quatVals: number[] = [];
+          const scaleVals: number[] = [];
+
+          sorted.forEach((kf) => {
+            posVals.push(kf.position[0], kf.position[1], kf.position[2]);
+            tempEuler.set(
+              degToRad(kf.rotation[0]),
+              degToRad(kf.rotation[1]),
+              degToRad(kf.rotation[2]),
+              'XYZ'
+            );
+            tempQuat.setFromEuler(tempEuler);
+            quatVals.push(tempQuat.x, tempQuat.y, tempQuat.z, tempQuat.w);
+            scaleVals.push(kf.scale[0], kf.scale[1], kf.scale[2]);
+          });
+
+          const nodeName = group.uuid;
+          tracks.push(new THREE.VectorKeyframeTrack(`${nodeName}.position`, times, posVals));
+          tracks.push(new THREE.QuaternionKeyframeTrack(`${nodeName}.quaternion`, times, quatVals));
+          tracks.push(new THREE.VectorKeyframeTrack(`${nodeName}.scale`, times, scaleVals));
+        });
+
+        const animations =
+          tracks.length > 0 ? [new THREE.AnimationClip('StudioAnimation', -1, tracks)] : [];
+
         const exporter = new GLTFExporter();
         exporter.parse(
           engine.userRoot,
@@ -1208,7 +1567,7 @@ export const ViewportCanvas = forwardRef<ViewportHandle, ViewportCanvasProps>(
             restoreHelpers();
             console.error('GLB export failed:', err);
           },
-          { binary: true }
+          { binary: true, animations }
         );
       },
       exportOBJ: () => {

@@ -1,5 +1,8 @@
 export type MeshPrimitiveType =
   | 'suzanne'
+  | 'cow'
+  | 'police_car'
+  | 'highway'
   | 'cube'
   | 'uv_sphere'
   | 'ico_sphere'
@@ -50,6 +53,8 @@ export type DockTab =
   | 'material'
   | 'modifiers'
   | 'timeline'
+  | 'captures'
+  | 'mcp'
   | 'world';
 
 export interface SculptSettings {
@@ -116,6 +121,29 @@ export interface SceneObjectData {
 
 export type AnimationEasing = 'smooth' | 'linear' | 'bounce';
 
+export type AnimationPresetId =
+  | 'turntable_360'
+  | 'hover_bob'
+  | 'bounce_drop'
+  | 'pulse_scale'
+  | 'swing_pendulum'
+  | 'orbit_loop';
+
+export interface AnimationClipTrack {
+  objectName: string;
+  keyframes: KeyframeData[];
+}
+
+export interface AnimationClipDocument {
+  version: number;
+  type: 'blender-web-animation';
+  name: string;
+  fps: number;
+  totalFrames: number;
+  easing: AnimationEasing;
+  tracks: AnimationClipTrack[];
+}
+
 export interface TimelineState {
   playing: boolean;
   currentFrame: number;
@@ -123,6 +151,7 @@ export interface TimelineState {
   fps: number;
   loop: boolean;
   easing: AnimationEasing;
+  autoKey?: boolean;
 }
 
 export interface WorldSettings {
@@ -143,4 +172,37 @@ export interface SceneStats {
   vertices: number;
   triangles: number;
   selectedDimensions?: [number, number, number];
+}
+
+export interface CapturedMediaItem {
+  id: string;
+  kind: 'photo' | 'video';
+  title: string;
+  url: string;
+  blob: Blob;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: number;
+  durationSec?: number;
+}
+
+export interface AgentActivityItem {
+  id: string;
+  tool: string;
+  summary: string;
+  timestamp: number;
+}
+
+export interface McpStatusInfo {
+  connected: boolean;
+  activeSessions: number;
+  connectedViewports: number;
+  revision: number;
+  authRequired: boolean;
+  endpointPath: string;
+  ssePath?: string;
+  openApiPath?: string;
+  restToolPath?: string;
+  tools: Array<{ name: string; description: string }>;
+  recentActivity: AgentActivityItem[];
 }
