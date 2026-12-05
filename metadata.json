@@ -1,0 +1,5 @@
+{
+  "name": "Blender Web Studio",
+  "description": "Interactive 3D modeling, PBR shading, procedural modifiers, and studio lighting viewport inspired by Blender.",
+  "requestFramePermissions": []
+}
